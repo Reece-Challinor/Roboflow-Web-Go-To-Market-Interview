@@ -1,0 +1,305 @@
+Make these changes:
+
+urrent Application Structure:
+
+    Flask Backend: main.py serves the web application on port 5000
+    Frontend: HTML template with RoboFlow.js integration for computer vision
+    Current Model: It's configured to use Microsoft's COCO model as an example
+    Features: Real-time webcam object detection with bounding boxes
+
+Required Updates:
+
+I found the configuration that needs to be updated in templates/index.html:
+
+Line 18 - Publishable Key:
+
+    Current: var publishable_key = "YOUR_PUBLISHABLE_KEY_HERE";
+    Should be: var publishable_key = "rf_lqw9MouYaOW0JkJj0Jxuu0IDQlC2";
+
+Line 29 - Model Name:
+
+    Current: const MODEL_NAME = "your-model-name";
+    Should be: const MODEL_NAME = "gotomarket-interview-4xeyq";
+
+Line 30 - Model Version:
+
+    Currently set to: const MODEL_VERSION = 1;
+    You'll need to provide the correct version number for your model
+
+Next Steps:
+
+To apply these changes and get your app running, I'll need to switch to Build mode. Would you like me to:
+
+    Update the configuration with your RoboFlow credentials
+    Set up and start the Flask server
+    Verify everything is working correctly
+
+Also, please provide:
+
+    The model version number for your gotomarket-interview-4xeyq project (if it's not version 1)
+    Any specific model name within your project if different from the project name
+
+
+Create a  a clip-classification demo now. Minimal edits + a working sliding-window “clip” aggregator.
+
+# 1) `templates/index.html` (swap in this whole file)
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Go-to-Market: Clip Classification (Construction)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    body { font-family: system-ui, sans-serif; margin: 0; padding: 16px; }
+    #wrap { display: grid; grid-template-columns: 640px 1fr; gap: 16px; align-items: start; }
+    video, canvas { width: 640px; height: 360px; background:#111; border-radius: 12px; }
+    .pill { display:inline-block; padding:6px 10px; border-radius:999px; background:#eee; margin-right:8px; }
+    #status { margin-top: 8px; }
+    table { border-collapse: collapse; width: 100%; }
+    th, td { border-bottom: 1px solid #eee; padding: 6px 8px; text-align:left; }
+    #controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    button { padding:8px 12px; border-radius:10px; border:1px solid #ddd; background:#fafafa; cursor:pointer; }
+    input[type="number"] { width: 72px; }
+    .ok { background:#e8f8ec; }
+  </style>
+</head>
+<body>
+  <h1>Construction Activity Clip Classifier</h1>
+  <div id="controls">
+    <span class="pill">Project: <strong>gotomarket-interview-4xeyq</strong></span>
+    <label>Clip (s): <input id="clipSeconds" type="number" value="3" min="1" max="10"></label>
+    <label>FPS: <input id="fps" type="number" value="4" min="1" max="15"></label>
+    <button id="startBtn">Start</button>
+    <button id="stopBtn" disabled>Stop</button>
+  </div>
+
+  <div id="wrap">
+    <div>
+      <video id="video" autoplay muted playsinline></video>
+      <canvas id="canvas" width="640" height="360"></canvas>
+      <div id="status"></div>
+    </div>
+    <div>
+      <h3>Clip Timeline</h3>
+      <table id="timeline">
+        <thead><tr><th>Start</th><th>End</th><th>Label</th><th>Confidence</th></tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="pill ok">Model: <code id="modelTag"></code></p>
+    </div>
+  </div>
+
+  <script>
+    // === Roboflow Hosted Inference (Classification) ===
+    // Fill these 3 values (per request):
+    var publishable_key = "rf_lqw9MouYaOW0JkJj0Jxuu0IDQlC2";   // Line 18 replacement
+    const MODEL_NAME = "gotomarket-interview-4xeyq";            // Line 29 replacement
+    const MODEL_VERSION = 1;                                    // Set your actual version
+
+    const CLASSIFY_URL = `https://classify.roboflow.com/${MODEL_NAME}/${MODEL_VERSION}?api_key=${publishable_key}`;
+
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+    const timelineBody = document.querySelector("#timeline tbody");
+    const modelTag = document.getElementById("modelTag");
+    modelTag.textContent = `${MODEL_NAME}@${MODEL_VERSION}`;
+
+    let running = false, loopHandle = null, frameTimer = null;
+    let fps = parseInt(document.getElementById("fps").value, 10);
+    let clipSeconds = parseInt(document.getElementById("clipSeconds").value, 10);
+
+    // Ring buffer of last N predictions
+    let buffer = []; // {t,label,conf}
+    let clipStart = null;
+    let currentClipLabel = null;
+
+    async function setupCam() {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360 } });
+      video.srcObject = stream;
+      await video.play();
+    }
+
+    function drawHUD(label, conf) {
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "rgba(0,0,0,0.6)";
+      ctx.fillRect(0, 0, canvas.width, 40);
+      ctx.fillStyle = "#fff";
+      ctx.font = "16px system-ui";
+      ctx.fillText(`Clip label: ${label ?? "—"}   conf: ${conf != null ? conf.toFixed(2) : "—"}`, 12, 26);
+    }
+
+    function majorityLabel(items) {
+      const votes = new Map();
+      items.forEach(({label, conf}) => {
+        if (!label) return;
+        votes.set(label, (votes.get(label) || 0) + conf);
+      });
+      let best = null, bestScore = -1;
+      for (const [k, v] of votes.entries()) if (v > bestScore) { best = k; bestScore = v; }
+      const total = [...votes.values()].reduce((a,b)=>a+b,0) || 1;
+      return {label: best, aggConf: bestScore/total};
+    }
+
+    async function classifyFrame() {
+      // Grab JPEG blob from canvas
+      const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", 0.8));
+      const resp = await fetch(CLASSIFY_URL, { method: "POST", body: blob });
+      const json = await resp.json();
+
+      // Robust parsing across variants
+      let topLabel = null, topConf = null;
+      if (json?.top?.class) { topLabel = json.top.class; topConf = json.top.confidence ?? json.top.conf ?? 0; }
+      else if (Array.isArray(json?.predictions) && json.predictions.length) {
+        topLabel = json.predictions[0].class;
+        topConf  = json.predictions[0].confidence ?? json.predictions[0].probability ?? 0;
+      }
+      return { label: topLabel, conf: Number(topConf)||0 };
+    }
+
+    function closeClip(endTime, label, conf) {
+      const tr = document.createElement("tr");
+      const t0 = new Date(clipStart).toLocaleTimeString();
+      const t1 = new Date(endTime).toLocaleTimeString();
+      tr.innerHTML = `<td>${t0}</td><td>${t1}</td><td><strong>${label ?? "—"}</strong></td><td>${conf?.toFixed(2) ?? "—"}</td>`;
+      timelineBody.prepend(tr);
+      clipStart = null;
+      currentClipLabel = null;
+    }
+
+    async function loop() {
+      if (!running) return;
+
+      // Draw frame → classify → update buffer
+      drawHUD(currentClipLabel, 0);
+      const { label, conf } = await classifyFrame();
+
+      const now = Date.now();
+      buffer.push({ t: now, label, conf });
+      const horizonMs = clipSeconds * 1000;
+      // Drop old frames outside the window
+      buffer = buffer.filter(x => now - x.t <= horizonMs);
+
+      // Aggregate current window
+      const { label: aggLabel, aggConf } = majorityLabel(buffer);
+
+      // Start or update clip
+      if (!clipStart) clipStart = now;
+      if (currentClipLabel === null) currentClipLabel = aggLabel;
+
+      // If label switched and we had a prior label long enough → close previous clip
+      const labelChanged = aggLabel && currentClipLabel && aggLabel !== currentClipLabel;
+      const clipLongEnough = buffer.length >= Math.max(2, Math.round(fps * clipSeconds * 0.6));
+      if (labelChanged && clipLongEnough) {
+        closeClip(now, currentClipLabel, aggConf);
+        clipStart = now; // new clip begins
+      }
+      currentClipLabel = aggLabel || currentClipLabel;
+
+      drawHUD(currentClipLabel, aggConf || 0);
+      statusEl.textContent = `fps=${fps}  window=${clipSeconds}s  frames=${buffer.length}`;
+
+      loopHandle = requestAnimationFrame(loop);
+    }
+
+    async function start() {
+      document.getElementById("startBtn").disabled = true;
+      document.getElementById("stopBtn").disabled = false;
+      fps = parseInt(document.getElementById("fps").value, 10);
+      clipSeconds = parseInt(document.getElementById("clipSeconds").value, 10);
+
+      await setupCam();
+      running = true;
+
+      // Fixed-rate sampling: draw → classify at ~fps
+      if (frameTimer) clearInterval(frameTimer);
+      frameTimer = setInterval(() => { if (running) loop(); }, 1000 / Math.max(1, fps));
+    }
+
+    function stop() {
+      running = false;
+      if (loopHandle) cancelAnimationFrame(loopHandle);
+      if (frameTimer) clearInterval(frameTimer);
+      document.getElementById("startBtn").disabled = false;
+      document.getElementById("stopBtn").disabled = true;
+    }
+
+    document.getElementById("startBtn").addEventListener("click", start);
+    document.getElementById("stopBtn").addEventListener("click", stop);
+  </script>
+</body>
+</html>
+```
+
+# 2) `main.py` (minimal Flask; keep if you already have it)
+
+```python
+from flask import Flask, render_template, send_from_directory
+
+app = Flask(__name__)
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+# (Optional) simple healthcheck
+@app.route("/healthz")
+def healthz():
+    return {"ok": True}
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
+```
+
+# 3) Run
+
+* Replit “Run” should already start Flask on port 5000.
+* If needed locally: `pip install flask` then `python main.py`.
+
+# 4) Model wiring (what to set)
+
+* `publishable_key` set as provided.
+* `MODEL_NAME = "gotomarket-interview-4xeyq"`.
+* `MODEL_VERSION = <your integer>` — use your actual Roboflow version (default 1 if this is the first).
+
+# 5) What the app does (out of the box)
+
+* Captures webcam frames at configurable FPS.
+* Sends each frame to Roboflow **classification** endpoint.
+* Aggregates frame predictions over a sliding window (default 3 s) → emits a “clip” label (majority-vote, confidence-weighted).
+* Renders a live HUD and appends a timeline row whenever the clip label switches.
+
+# 6) Fast dataset → training notes (for your GTM story)
+
+* Classes to start with: `scoop`, `dump`, `travel`, `idle`.
+* 3–5 s clips, 100–200 clips/class (balanced).
+* Train a Roboflow **Classification** project (`gotomarket-interview-4xeyq`), export Version **N**.
+* This frontend will immediately pick up the new version by changing `MODEL_VERSION`.
+
+# 7) Optional: quick clip slicer (local prep)
+
+```python
+# clip_slicer.py — makes 3s clips every 3s from source videos
+# usage: python clip_slicer.py /path/to/videos out_dir 3
+import os, sys, subprocess, glob
+src, out, sec = sys.argv[1], sys.argv[2], int(sys.argv[3])
+os.makedirs(out, exist_ok=True)
+for vp in glob.glob(os.path.join(src, "**/*.mp4"), recursive=True):
+    base = os.path.splitext(os.path.basename(vp))[0]
+    # probe duration
+    import json
+    cmd = ["ffprobe","-v","quiet","-print_format","json","-show_format",vp]
+    meta = json.loads(subprocess.check_output(cmd))
+    dur = float(meta["format"]["duration"])
+    t = 0
+    i = 0
+    while t + sec <= dur:
+        outp = os.path.join(out, f"{base}_clip{i:04d}.mp4")
+        subprocess.check_call(["ffmpeg","-y","-ss",str(t),"-t",str(sec),"-i",vp,"-c","copy",outp])
+        t += sec; i += 1
+print("done")
+```
+
